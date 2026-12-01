@@ -132,7 +132,7 @@ back to a range)
 **Files:** `Package.swift`
 
 - `reticulum-swift` now resolves to `https://github.com/kishontivf/reticulum-swift.git`,
-  `from: "0.4.3"` (upstream: `torlando-tech/reticulum-swift`, `from: "0.3.0"`).
+  `from: "0.6.1"` (upstream: `torlando-tech/reticulum-swift`, `from: "0.3.0"`).
 - A commented-out `.package(path: "../reticulum-swift")` line is kept for local development.
 - SWCompression went to `exact: "4.8.7"` in `ce27afc` and back to upstream's `"4.8.0" ..< "4.9.0"`
   range in `457eb4e`. It diverges again since the 4.9 bump — see [D11](#d11).
@@ -488,6 +488,7 @@ HEAD the file described at that point.
 
 | Date | Covers | Change |
 |------|--------|--------|
+| 2026-12-01 | uncommitted | [D1](#d1): reticulum floor 0.6.1, for its path-response ratchet flag and resource advert retry. Floor bumps after 0.4.3 are not yet audited into the ledger. |
 | 2026-11-12 | `6a4962d` + uncommitted | Added [D13](#d13) and the schema ledger's S1 (`v7_message_annotations`, logged late) and S2 (`v8_kvf_pin_changes`). Commits since `3aa1b8b` are not yet audited into the commit ledger. |
 | 2026-09-25 | `3aa1b8b` + uncommitted | Added [D12](#d12) (host delivery policy, proof after admission). |
 | 2026-09-15 | `ef0c712` + uncommitted | Added [D11](#d11) (GRDB 7, SWCompression 4.9, macOS 14 / iOS 17) and [D6](#d6)'s tests; D1 no longer carries SWCompression; re-sync checklist gains the GRDB 6 API grep. Commits `19f7c6b`, `49061a6`, `93e3d0c` since `457eb4e` are not yet audited into the ledger. |
