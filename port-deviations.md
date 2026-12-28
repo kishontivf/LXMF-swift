@@ -720,6 +720,41 @@ proved by reticulum-swift before LXMF sees them, so they are unaffected.
 receive a delivery proof. **Upstream-worthy:** the policy hook yes; the proof ordering is a
 behavioural deviation and should stay documented here.
 
+### `persistPendingState` — save a queued message only when it changed (2026-12-28)
+
+**Site:** `Sources/LXMFSwift/Router/LXMRouter.swift` — `persistPendingState`, `lastSavedOutbound`,
+`StoredOutboundState`. Tests: `LXMRouterPendingSaveTests.swift`.
+
+**Python reference:** none. Python keeps `pending_outbound` in memory only; this port added the save.
+
+**Swift change:** the router remembers state, method and delivery attempts of each queued message's
+last save, and saves again only when one of them changed. The entry is dropped when the message
+leaves the queue. `persistPendingState` returns how many messages it saved.
+
+**Reason:** `processOutbound` runs every second and saved every queued message each time: about
+20 KB of database writes per message per second, 1.8 GB for one message queued its full 24 h. On one
+phone this was most of the 2.6–8.5 GB written a day. **Upstream-worthy:** yes.
+
+### `lxmfDelivery` / `handleOutbound` — ephemeral messages live in memory only (2026-12-28)
+
+**Sites:** `Sources/LXMFSwift/Router/LXMRouter.swift` — `LXEphemeralPolicy`, `setEphemeralPolicy(_:)`,
+`store(_:)` (every message save), `hasDelivered(_:)`, `rememberEphemeralDelivery(_:)`,
+`EPHEMERAL_ID_EXPIRY`. Tests: `LXMRouterEphemeralTests.swift`.
+
+**Python reference:** `LXMRouter.py:1911` — `lxmf_delivery` records every message's hash in
+`locally_delivered_transient_ids` (kept `MESSAGE_EXPIRY * 6`, saved on exit and after a sync).
+
+**Swift change:** a host-installed policy marks a message ephemeral from its fields. Such a message
+gets no row, inbound or outbound, and its ID goes to an in-memory map instead of
+`local_deliveries`. An ID is kept 24 h (`MAX_OUTBOUND_AGE`, a sender's retry limit) and renewed on
+each repeat. The duplicate check reads both. A relaunch empties the map. State updates by hash alone are left as they are:
+they find no row and write nothing.
+
+**Reason:** the host sends frequent control messages directly, with no propagated copy, so only a
+quick retry can repeat one. Each one rewrote the whole `local_deliveries` file (2.1 MB after 23 days
+on one phone, 4–7.7 GB a day) and was inserted and then deleted again (82 KB each). Python saves
+that file far less often, so it does not pay this. **Upstream-worthy:** the policy hook, maybe.
+
 ## Resolved deviations
 
 (none yet — this file was created during the iOS smoke-pipeline

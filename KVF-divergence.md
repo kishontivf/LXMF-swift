@@ -36,6 +36,8 @@ themselves a divergence and are listed under [D3](#d3) below.
 | [D11](#d11) | Package.swift, Storage | GRDB 7 + SWCompression 4.9; platform floor macOS 14 / iOS 17 | _uncommitted_ | — |
 | [D12](#d12) | Router (inbound) | Host delivery policy (`setDeliveryPolicy`) before dedup/storage; proof sent after admission | _uncommitted_ | D3 |
 | [D13](#d13) | Storage | `pin_changes` table and its queries, for Intercom's message pinning | _uncommitted_ | — |
+| [D14](#d14) | Router (outbound) | `persistPendingState` saves a queued message only when it changed | _uncommitted_ | — |
+| [D15](#d15) | Router (in + out) | Host ephemeral policy (`setEphemeralPolicy`): no row, ID in memory for 1 h | _uncommitted_ | D12 |
 
 ### Commit ledger
 
@@ -422,6 +424,32 @@ The fork only stores and answers queries (`savePinChange`, `pinChanges(forConver
   whose *target* is that message, never by the row's own hash, because command envelopes are
   discarded through it.
 
+## D14 — Save a queued message only when it changed {#d14}
+
+**Commits:** _uncommitted_ (2026-12-28)
+
+**Files:** `Sources/LXMFSwift/Router/LXMRouter.swift` (`persistPendingState`, `lastSavedOutbound`,
+`StoredOutboundState`), `port-deviations.md`, `Tests/LXMFSwiftTests/LXMRouterPendingSaveTests.swift`
+
+Upstream saves every queued message at the end of every 1 s `processOutbound` pass: about 20 KB of
+writes per message per second, 1.8 GB for one message queued its full 24 h. The fork remembers
+state, method and delivery attempts of each message's last save and saves only on a change.
+`persistPendingState` now returns how many it saved.
+
+## D15 — Ephemeral messages live in memory only {#d15}
+
+**Commits:** _uncommitted_ (2026-12-28)
+
+**Files:** `Sources/LXMFSwift/Router/LXMRouter.swift` (`LXEphemeralPolicy`, `setEphemeralPolicy`,
+`store(_:)`, `hasDelivered(_:)`, `rememberEphemeralDelivery(_:)`, `EPHEMERAL_ID_EXPIRY`),
+`port-deviations.md`, `Tests/LXMFSwiftTests/LXMRouterEphemeralTests.swift`
+
+The host marks its direct-only control messages ephemeral from their fields. Every message save in
+the router goes through `store(_:)`, which skips them, so they get no row inbound or outbound and are
+not re-queued after a restart. Their IDs go to an in-memory map, not `local_deliveries`, whose
+whole-file rewrite per message cost 4–7.7 GB a day on one phone. An ID is kept 24 h, a sender's retry
+limit, and renewed on each repeat. The duplicate check reads both.
+
 ## Re-sync checklist
 
 When pulling new upstream work:
@@ -429,7 +457,8 @@ When pulling new upstream work:
 1. `git fetch upstream && git log --oneline HEAD..upstream/main`
 2. Re-sync `kishontivf/reticulum-swift` first if upstream moved its reticulum floor ([D1](#d1)).
 3. Conflict-prone files, in order of likelihood:
-   `Sources/LXMFSwift/Router/LXMRouter.swift` (D3, D4, **D9**, D8 call sites),
+   `Sources/LXMFSwift/Router/LXMRouter.swift` (D3, D4, **D9**, D8 call sites, D14, D15 —
+   every new `database.saveMessage` call in the router must go through `store(_:)`),
    `Sources/LXMFSwift/Router/LXMRouter+Delivery.swift` (D5, D8 call sites),
    `Sources/LXMFSwift/Storage/LXMFDatabase.swift` (D6, D10, D11, D13),
    `port-deviations.md` (D3), `Package.swift` (D1, D11).
@@ -488,6 +517,7 @@ HEAD the file described at that point.
 
 | Date | Covers | Change |
 |------|--------|--------|
+| 2026-12-28 | uncommitted | Added [D14](#d14) (save on change) and [D15](#d15) (ephemeral policy). [D1](#d1): reticulum floor 0.7.0, for the removal of upstream's resource debug file. Upstream's `com.columba.core` logger subsystem (`LXMRouter+Propagation`, `LXMRouter+Sync`) is `lxmf.module`; `FIELD_COLUMBA_META` keeps its name, as it is public API for Columba's field. |
 | 2026-12-01 | uncommitted | [D1](#d1): reticulum floor 0.6.1, for its path-response ratchet flag and resource advert retry. Floor bumps after 0.4.3 are not yet audited into the ledger. |
 | 2026-11-12 | `6a4962d` + uncommitted | Added [D13](#d13) and the schema ledger's S1 (`v7_message_annotations`, logged late) and S2 (`v8_kvf_pin_changes`). Commits since `3aa1b8b` are not yet audited into the commit ledger. |
 | 2026-09-25 | `3aa1b8b` + uncommitted | Added [D12](#d12) (host delivery policy, proof after admission). |

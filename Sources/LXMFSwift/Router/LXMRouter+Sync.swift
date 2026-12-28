@@ -20,7 +20,7 @@ import Foundation
 import ReticulumSwift
 import os.log
 
-private let syncLogger = Logger(subsystem: "com.columba.core", category: "Sync")
+private let syncLogger = Logger(subsystem: "lxmf.module", category: "Sync")
 
 extension LXMRouter {
 

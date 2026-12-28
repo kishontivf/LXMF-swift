@@ -40,6 +40,10 @@ public enum LXDeliveryOutcome: Sendable, Equatable {
 /// this point; see port-deviations.md.
 public typealias LXDeliveryPolicy = @Sendable (_ sourceHash: Data, _ fields: [UInt8: Any]?) async -> Bool
 
+/// FORK ADDITION. Host-supplied rule that marks a message ephemeral from its fields: the router keeps
+/// it in memory only, with no row and no ID in `local_deliveries`. See port-deviations.md.
+public typealias LXEphemeralPolicy = @Sendable (_ fields: [UInt8: Any]?) -> Bool
+
 /// LXMF message router actor.
 ///
 /// Manages outbound message queues, processes delivery attempts, handles incoming messages,
@@ -110,6 +114,10 @@ public actor LXMRouter {
     /// local_deliveries), mirroring python (LXMRouter.py:956-961).
     public static let DUPLICATE_CACHE_EXPIRY: TimeInterval = MESSAGE_EXPIRY * 6
 
+    /// FORK ADDITION. How long a received ephemeral message's ID is kept in memory, renewed on each
+    /// repeat. A sender whose proof got lost retries for up to `MAX_OUTBOUND_AGE`, so the ID lasts as long.
+    public static let EPHEMERAL_ID_EXPIRY: TimeInterval = MAX_OUTBOUND_AGE
+
     /// Maximum age (seconds) for pending outbound messages before marking as failed.
     /// Prevents crash loops from stuck messages that can never be delivered.
     /// Set high (24h) to avoid prematurely failing messages on slow mesh networks.
@@ -170,6 +178,10 @@ public actor LXMRouter {
     /// because that struct is persisted — a new field would change the stored format for a
     /// value that is meaningless across a restart anyway. Pruned to the queue each pass.
     private var pathlessBackoffSteps: [Data: Int] = [:]
+
+    /// FORK ADDITION. What each queued message's row held when `persistPendingState` last saved it.
+    /// A message waiting unchanged is then not written again on every pass. Pruned to the queue.
+    private var lastSavedOutbound: [Data: StoredOutboundState] = [:]
 
     /// Hashes of messages parked after their route was written off, waiting out
     /// `UNPROVEN_ROUTE_RETRY_WAIT`. Released early by `wakeMessagesWithFreshPath` once a usable
@@ -341,6 +353,41 @@ public actor LXMRouter {
 
     public func setDeliveryPolicy(_ policy: LXDeliveryPolicy?) {
         deliveryPolicy = policy
+    }
+
+    private var ephemeralPolicy: LXEphemeralPolicy?
+
+    /// FORK ADDITION. See `LXEphemeralPolicy`.
+    public func setEphemeralPolicy(_ policy: LXEphemeralPolicy?) {
+        ephemeralPolicy = policy
+    }
+
+    /// FORK ADDITION. IDs of received ephemeral messages, by arrival, kept for `EPHEMERAL_ID_EXPIRY`.
+    private var ephemeralDeliveredIDs: [Data: Date] = [:]
+
+    private func isEphemeral(_ message: LXMessage) -> Bool {
+        ephemeralPolicy?(message.fields) ?? false
+    }
+
+    /// FORK ADDITION. Every message save goes through here, so an ephemeral message never reaches
+    /// the database. A state update by hash alone needs no check: it finds no row and writes nothing.
+    private func store(_ message: LXMessage) async throws {
+        guard !isEphemeral(message) else { return }
+        try await database.saveMessage(message)
+    }
+
+    private func hasDelivered(_ messageHash: Data) -> Bool {
+        if deliveredTransientIDs[messageHash] != nil { return true }
+        guard let deliveredAt = ephemeralDeliveredIDs[messageHash] else { return false }
+        return Date().timeIntervalSince(deliveredAt) < Self.EPHEMERAL_ID_EXPIRY
+    }
+
+    private func rememberEphemeralDelivery(_ messageHash: Data) {
+        let now = Date()
+        ephemeralDeliveredIDs = ephemeralDeliveredIDs.filter { (entry: (key: Data, value: Date)) in
+            now.timeIntervalSince(entry.value) < Self.EPHEMERAL_ID_EXPIRY
+        }
+        ephemeralDeliveredIDs[messageHash] = now
     }
 
     /// The proof is withheld only when the policy said no: a duplicate or a parse failure still
@@ -548,7 +595,7 @@ public actor LXMRouter {
 
         // Persist to database before processing so the message survives force-quit
         do {
-            try await database.saveMessage(message)
+            try await store(message)
         } catch {
             routerLogger.error("Failed to persist message: \(error)")
         }
@@ -694,13 +741,19 @@ public actor LXMRouter {
             }
 
             // Check duplicate (transient ID = message hash)
-            if deliveredTransientIDs[message.hash] != nil {
+            if hasDelivered(message.hash) {
+                if ephemeralDeliveredIDs[message.hash] != nil { rememberEphemeralDelivery(message.hash) }
                 routerLogger.info("REJECTED: duplicate hash=\(msgHashHex)")
                 return .duplicate
             }
 
-            // Record as delivered: cache + prune + persist so dedup survives a restart.
-            recordDelivered(message.hash)
+            // Record as delivered: cache + prune + persist so dedup survives a restart. An
+            // ephemeral message's ID stays in memory only (FORK CHANGE, see port-deviations.md).
+            if isEphemeral(message) {
+                rememberEphemeralDelivery(message.hash)
+            } else {
+                recordDelivered(message.hash)
+            }
 
             // Apply physical stats if provided
             if let stats = physicalStats {
@@ -716,7 +769,7 @@ public actor LXMRouter {
             // Store in database and await completion so message is persisted
             // before the delegate callback triggers UI reload.
             do {
-                try await database.saveMessage(message)
+                try await store(message)
             } catch {
                 routerLogger.error("Failed to persist message: \(error)")
                 // Roll back the dedup entry. `recordDelivered` ran BEFORE the save (matching
@@ -1035,7 +1088,7 @@ public actor LXMRouter {
                                 // in-memory queue (the resource callbacks own its terminal state).
                                 var outboundSnapshot = snapshot
                                 outboundSnapshot.state = .outbound
-                                try? await database.saveMessage(outboundSnapshot)
+                                try? await store(outboundSnapshot)
                                 indicesToRemove.insert(i)
                             } else {
                                 // SMALL-PACKET path (state == .sent): KEEP in `pendingOutbound` and wait
@@ -1046,7 +1099,7 @@ public actor LXMRouter {
                                 // save so `deliveryAttempts` + state survive an NE reload (otherwise the
                                 // retry budget resets to 0 → unbounded retries).
                                 pendingOutbound[i].nextDeliveryAttempt = Date().addingTimeInterval(Self.DELIVERY_RETRY_WAIT)
-                                try? await database.saveMessage(pendingOutbound[i])
+                                try? await store(pendingOutbound[i])
                             }
                         }
                     } else {
@@ -1166,7 +1219,7 @@ public actor LXMRouter {
                             // and retries.
                             var outboundSnapshot = snapshot
                             outboundSnapshot.state = .outbound
-                            try? await database.saveMessage(outboundSnapshot)
+                            try? await store(outboundSnapshot)
                         } else {
                             // Small-packet path (sendPropagated set
                             // `state = .sent` after `waitForPacketProof`
@@ -1489,7 +1542,7 @@ public actor LXMRouter {
         if let idx = pendingOutbound.firstIndex(where: { $0.destinationHash == destinationHash && $0.state == .sent }) {
             pendingOutbound[idx].state = .outbound
             let snapshot = pendingOutbound[idx]
-            try? await database.saveMessage(snapshot)
+            try? await store(snapshot)
         }
 
         // Front-load the path request (mirrors python LXMRouter.py:2631) so the
@@ -1517,6 +1570,15 @@ public actor LXMRouter {
     /// Read the in-memory state of a queued message by hash (test-only).
     internal func _pendingStateForTesting(messageHash: Data) -> LXMessageState? {
         pendingOutbound.first(where: { $0.hash == messageHash })?.state
+    }
+
+    /// Record a received ephemeral message's ID as of `date` (test-only).
+    internal func _rememberEphemeralDeliveryForTesting(_ messageHash: Data, at date: Date) {
+        ephemeralDeliveredIDs[messageHash] = date
+    }
+
+    internal func _ephemeralDeliveryDateForTesting(_ messageHash: Data) -> Date? {
+        ephemeralDeliveredIDs[messageHash]
     }
 
     /// Handle outbound resource transfer completion (RESOURCE_PRF received).
@@ -1950,14 +2012,29 @@ public actor LXMRouter {
     ///
     /// Batches all saves into a single detached Task to avoid memory accumulation
     /// from N captured message copies (important for large image messages).
-    public func persistPendingState() async {
-        guard !pendingOutbound.isEmpty else { return }
-        let messages = pendingOutbound  // Single copy of the array
+    ///
+    /// FORK CHANGE: saves only the messages whose stored fields changed since their last save
+    /// here, and returns how many. Upstream saved every queued message on every 1 s pass, about
+    /// 20 KB each time (see port-deviations.md).
+    @discardableResult
+    public func persistPendingState() async -> Int {
+        let queued = Set(pendingOutbound.map(\.hash))
+        lastSavedOutbound = lastSavedOutbound.filter { (entry: (key: Data, value: StoredOutboundState)) in
+            queued.contains(entry.key)
+        }
+        let changed = pendingOutbound.filter { (message: LXMessage) in
+            !isEphemeral(message) && lastSavedOutbound[message.hash] != StoredOutboundState(message)
+        }
+        guard !changed.isEmpty else { return 0 }
+        for message in changed {
+            lastSavedOutbound[message.hash] = StoredOutboundState(message)
+        }
         Task.detached { [database] in
-            for message in messages {
+            for message in changed {
                 try? await database.saveMessage(message)
             }
         }
+        return changed.count
     }
 
     /// Check if delivery should be attempted for message.
@@ -2115,5 +2192,20 @@ public struct PhysicalStats: Sendable {
         self.snr = snr
         self.q = q
         self.receivingInterface = receivingInterface
+    }
+}
+
+// MARK: - Stored outbound state
+/// The fields of a queued message's row that the router changes while it waits. `progress` is left
+/// out: the row always stores 0.
+private struct StoredOutboundState: Equatable {
+    let state: LXMessageState
+    let method: LXDeliveryMethod
+    let deliveryAttempts: Int
+
+    init(_ message: LXMessage) {
+        state = message.state
+        method = message.method
+        deliveryAttempts = message.deliveryAttempts
     }
 }

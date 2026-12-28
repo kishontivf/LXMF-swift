@@ -18,7 +18,7 @@ import Foundation
 import ReticulumSwift
 import os.log
 
-private let propLogger = Logger(subsystem: "com.columba.core", category: "Propagation")
+private let propLogger = Logger(subsystem: "lxmf.module", category: "Propagation")
 
 extension LXMRouter {
 
